@@ -11,23 +11,30 @@ namespace IntroSkip
         private readonly SiraLog _siraLog;
         private readonly IVRPlatformHelper _vrPlatformHelper;
         private readonly ISkipDisplayService _skipDisplayService;
-        private AudioTimeSyncController _audioTimeSyncController;
+        private readonly AudioTimeSyncController _audioTimeSyncController;
         private readonly IReadonlyBeatmapData _readonlyBeatmapData;
         private readonly AudioTimeSyncController.InitData _initData;
+        private readonly IVariableMovementDataProvider? _variableMovementDataProvider;
         private readonly Rect _headSpaceRect = new Rect(1, 1, 2, 2);
 
-        private float _introSkipTime = -1f;
+        private float _firstObjectTime = -1f;
         private float _outroSkipTime = -1f;
         private bool _skippableOutro = false;
         private bool _skippableIntro = false;
         private float _lastObjectSkipTime = -1f;
+        private bool _awaitingInputRelease = true;
+
+        // Land before the first object starts spawning, not just before it reaches the player.
+        // spawnAheadTime is 0 until BeatmapObjectSpawnController.Start initializes the provider, so 2s is the floor.
+        private float IntroSkipTime => _firstObjectTime - Mathf.Max(2f, (_variableMovementDataProvider?.spawnAheadTime ?? 0f) + 0.5f);
 
         public bool CanSkip => InIntroPhase || InOutroPhase;
-        public bool InIntroPhase => (Utilities.AudioTimeSyncSource(ref _audioTimeSyncController).time < _introSkipTime) && _skippableIntro;
-        public bool InOutroPhase => Utilities.AudioTimeSyncSource(ref _audioTimeSyncController).time > _lastObjectSkipTime && Utilities.AudioTimeSyncSource(ref _audioTimeSyncController).time < _outroSkipTime && _skippableOutro;
-        public bool WantsToSkip => _audioTimeSyncController.state == IAudioTimeSource.State.Playing && (_vrPlatformHelper.GetTriggerValue(XRNode.LeftHand) >= .8f || _vrPlatformHelper.GetTriggerValue(XRNode.RightHand) >= .8f || Input.GetKey(KeyCode.I));
+        public bool InIntroPhase => _skippableIntro && _audioTimeSyncController.songTime < IntroSkipTime;
+        public bool InOutroPhase => _skippableOutro && _audioTimeSyncController.songTime > _lastObjectSkipTime && _audioTimeSyncController.songTime < _outroSkipTime;
+        public bool SkipInputPressed => _vrPlatformHelper.GetTriggerValue(XRNode.LeftHand) >= .8f || _vrPlatformHelper.GetTriggerValue(XRNode.RightHand) >= .8f || Input.GetKey(KeyCode.I);
+        public bool WantsToSkip => _audioTimeSyncController.state == IAudioTimeSource.State.Playing && !_awaitingInputRelease && SkipInputPressed;
 
-        public SkipDaemon(Config config, SiraLog siraLog, IVRPlatformHelper vrPlatformHelper, ISkipDisplayService skipDisplayService, AudioTimeSyncController audioTimeSyncController, IReadonlyBeatmapData readonlyBeatmapData, AudioTimeSyncController.InitData initData)
+        public SkipDaemon(Config config, SiraLog siraLog, IVRPlatformHelper vrPlatformHelper, ISkipDisplayService skipDisplayService, AudioTimeSyncController audioTimeSyncController, IReadonlyBeatmapData readonlyBeatmapData, AudioTimeSyncController.InitData initData, [InjectOptional] IVariableMovementDataProvider? variableMovementDataProvider = null)
         {
             _config = config;
             _siraLog = siraLog;
@@ -36,15 +43,17 @@ namespace IntroSkip
             _skipDisplayService = skipDisplayService;
             _readonlyBeatmapData = readonlyBeatmapData;
             _audioTimeSyncController = audioTimeSyncController;
+            _variableMovementDataProvider = variableMovementDataProvider;
         }
 
         public void Initialize()
         {
             _skippableIntro = false;
             _skippableOutro = false;
-            _introSkipTime = -1;
+            _firstObjectTime = -1;
             _outroSkipTime = -1;
             _lastObjectSkipTime = -1;
+            _awaitingInputRelease = true;
 
             var beatmapDataItems = _readonlyBeatmapData.allBeatmapDataItems;
             float firstObjectTime = _initData.audioClip.length;
@@ -54,14 +63,19 @@ namespace IntroSkip
 
             foreach (var item in beatmapDataItems)
             {
-                if (item is NoteData note || (item is ObstacleData obstacle && IsObstacleInHeadArea(obstacle)))
-                {
-                    objectCount++;
-                    if (item.time < firstObjectTime)
-                        firstObjectTime = item.time;
-                    if (item.time > lastObjectTime)
-                        lastObjectTime = item.time;
-                }
+                float endTime;
+                if (item is NoteData)
+                    endTime = item.time;
+                else if (item is ObstacleData obstacle && IsObstacleInHeadArea(obstacle))
+                    endTime = item.time + obstacle.duration;
+                else
+                    continue;
+
+                objectCount++;
+                if (item.time < firstObjectTime)
+                    firstObjectTime = item.time;
+                if (endTime > lastObjectTime)
+                    lastObjectTime = endTime;
             }
 
             if (objectCount == 0)
@@ -70,7 +84,7 @@ namespace IntroSkip
             if (firstObjectTime > 5f)
             {
                 _skippableIntro = _config.AllowIntroSkip;
-                _introSkipTime = firstObjectTime - 2f;
+                _firstObjectTime = firstObjectTime;
             }
             if ((_initData.audioClip.length - lastObjectTime) >= 5f)
             {
@@ -80,11 +94,15 @@ namespace IntroSkip
             }
             _siraLog.Debug($"Skippable Intro: {_skippableIntro} | Skippable Outro: {_skippableOutro}");
             _siraLog.Debug($"First Object Time: {firstObjectTime} | Last Object Time: {lastObjectTime}");
-            _siraLog.Debug($"Intro Skip Time: {_introSkipTime} | Outro Skip Time: {_outroSkipTime}");
+            _siraLog.Debug($"Outro Skip Time: {_outroSkipTime}");
         }
 
         public void Tick()
         {
+            // Don't let a trigger that is still held from starting the level count as a skip.
+            if (!SkipInputPressed)
+                _awaitingInputRelease = false;
+
             if (CanSkip)
             {
                 if (!_skipDisplayService.Active)
@@ -94,14 +112,15 @@ namespace IntroSkip
                 {
                     _vrPlatformHelper.TriggerHapticPulse(XRNode.LeftHand, 0.1f, 0.2f, 1);
                     _vrPlatformHelper.TriggerHapticPulse(XRNode.RightHand, 0.1f, 0.2f, 1);
+                    _awaitingInputRelease = true;
                     if (InIntroPhase)
                     {
-                        Utilities.AudioTimeSyncSource(ref _audioTimeSyncController).time = _introSkipTime;
+                        SeekToSongTime(IntroSkipTime);
                         _skippableIntro = false;
                     }
                     else if (InOutroPhase)
                     {
-                        Utilities.AudioTimeSyncSource(ref _audioTimeSyncController).time = _outroSkipTime;
+                        SeekToSongTime(_outroSkipTime);
                         _skippableOutro = false;
                     }
                 }
@@ -111,6 +130,12 @@ namespace IntroSkip
                 _skipDisplayService.Hide();
                 return;
             }
+        }
+
+        private void SeekToSongTime(float songTime)
+        {
+            // SeekTo takes a real-time offset from the start song time: songTime = startSongTime + offset * timeScale
+            _audioTimeSyncController.SeekTo((songTime - _audioTimeSyncController.startSongTime) / _audioTimeSyncController.timeScale);
         }
 
         private bool IsObstacleInHeadArea(ObstacleData data)
